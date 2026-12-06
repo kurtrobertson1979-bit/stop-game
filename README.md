@@ -8,4 +8,4 @@ A pass-and-play-free version of the classic letter game: everyone plays on their
 4. First to finish hits **STOP!** and every phone freezes.
 5. Answers are revealed: 10 for unique, 5 if someone else had it too, 0 for blank or wrong letter. Tap a dodgy answer to challenge it — a majority knocks it out.
 
-The host's phone runs the game (via PeerJS), so keep the host's screen on. Needs internet — wifi is fine.
+The host's phone runs the game, so keep the host's screen on. Phones talk through a free public relay over the internet, so it works on any wifi or mobile data.
