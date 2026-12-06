@@ -83,6 +83,10 @@
   .ans.rej .what .txt{text-decoration:line-through;color:#e63946}
   .dash{color:#c3c8d4}
   .warn{color:#e63946;font-weight:600}
+  .tagline{display:block;font-weight:600;font-size:12px;margin-top:2px}
+  .okc{color:#2a9d8f;text-transform:capitalize}
+  .muted2{color:#8a93ab;font-weight:400}
+  .ans.unk .txt{color:#8a93ab}
   .votes{font-size:12px;color:#e63946;font-weight:800;white-space:nowrap}
   .pts{font-weight:800;min-width:42px;text-align:center;padding:4px 8px;border-radius:999px;background:#eef0f5;color:#8a93ab}
   .pts.p10{background:#2a9d8f;color:#fff}
@@ -102,7 +106,7 @@
    (a plain secure websocket), so it works on any wifi — no phone-to-phone connection needed. ===== */
 const TOPIC = 'kr-stop-game-v2/';
 const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
-const DEFAULT_CATS = ["Boy's name", "Girl's name", "Animal", "Car", "Brand", "Country or city", "Food or drink", "Job"];
+const DEFAULT_CATS = ["Boy's name", "Girl's name", "Country", "City", "Animal", "Plant", "Food", "Fashion brand", "Car", "Music artist", "Musical instrument"];
 const ALL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const HARD = ['Q', 'X', 'Y', 'Z'];
 
@@ -218,20 +222,139 @@ function qrSvg(text) {
   catch (e) { return ''; }
 }
 
+/* =================== DICTIONARY =================== */
+// Word lists live in dict.js (loaded by the host only). Anything not in a list is looked up on Wikipedia.
+function catKeys(c) {
+  c = c.toLowerCase(); const k = [];
+  if (/boy|male|\bmen\b|\bman\b/.test(c)) k.push('boys');
+  if (/girl|female|women|woman/.test(c)) k.push('girls');
+  if (!k.length && /name/.test(c) && !/brand|band|artist|singer|film|movie|book|song/.test(c)) k.push('boys', 'girls');
+  if (/countr|nation/.test(c)) k.push('countries');
+  if (/city|cities|town|capital|place/.test(c)) k.push('cities');
+  if (/animal|creature|\bpets?\b|bird|fish|insect|mammal/.test(c)) k.push('animals');
+  if (/plant|flower|tree|herb/.test(c)) k.push('plants');
+  if (/food|drink|dish|fruit|veg|meal|snack/.test(c)) k.push('food');
+  if (/fashion|cloth|designer|brand/.test(c)) k.push('fashion');
+  if (/\bcars?\b|vehicle|motor/.test(c)) k.push('cars');
+  if (/instrument/.test(c)) k.push('instruments');
+  else if (/artist|singer|band|musician|rapper|music/.test(c)) k.push('music');
+  return k;
+}
+function osa(a, b, max) {   // edit distance that also counts swapped letters as one typo
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  const d = []; for (let i = 0; i <= a.length; i++) { d[i] = [i]; }
+  for (let j = 0; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    let rowMin = Infinity;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      rowMin = Math.min(rowMin, d[i][j]);
+    }
+    if (rowMin > max) return max + 1;
+  }
+  return d[a.length][b.length];
+}
+const typoAllowance = n => n <= 3 ? 0 : n <= 6 ? 1 : 2;
+let dictReady = null; const dictIdx = {};
+function loadDict() {
+  if (!dictReady) dictReady = new Promise(res => {
+    if (window.STOP_DICT) return res();
+    const sc = document.createElement('script'); sc.src = 'dict.js?v=2'; sc.onload = res; sc.onerror = res; document.head.appendChild(sc);
+  });
+  return dictReady;
+}
+function dictFor(key) {
+  if (dictIdx[key]) return dictIdx[key];
+  const by = {};
+  ((window.STOP_DICT || {})[key] || '').split('|').forEach(d => { const n = norm(d); if (n) (by[n[0]] || (by[n[0]] = [])).push({ n, d }); });
+  return dictIdx[key] = by;
+}
+function lookup(keys, ans) {
+  const words = ans.trim().split(/\s+/);
+  const tries = [norm(ans)];
+  if (words.length > 1) tries.push(norm(words[0]), norm(words[words.length - 1]));
+  for (const t of tries) if (t) for (const k of keys) for (const e of (dictFor(k)[t[0]] || [])) if (e.n === t) return { d: e.d, c: e.n, exact: true };
+  for (const t of tries) {
+    if (!t || t.length < 4) continue;
+    const lim = typoAllowance(t.length); let best = null;
+    for (const k of keys) for (const e of (dictFor(k)[t[0]] || [])) {
+      const dist = osa(t, e.n, lim);
+      if (dist <= lim && (!best || dist < best.dist)) best = { d: e.d, c: e.n, dist };
+    }
+    if (best) return best;
+  }
+  return null;
+}
+const wikiCache = {};
+function wikiCheck(ans, depth = 0) {
+  const a = norm(ans);
+  if (wikiCache[a] && !depth) return wikiCache[a];
+  const p = (async () => {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 5000);
+    try {
+      const r = await fetch('https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=6&srprop=&srinfo=suggestion&format=json&origin=*&srsearch=' + encodeURIComponent(ans), { signal: ctl.signal });
+      const j = await r.json(); clearTimeout(t);
+      const lim = typoAllowance(a.length);
+      for (const hit of ((j.query && j.query.search) || [])) {
+        const title = hit.title.replace(/\s*\(.*?\)\s*/g, ' ').trim(), n = norm(title);
+        if (!n) continue;
+        if (n === a || (a.length >= 4 && n.includes(a))) return { d: title, c: a };
+        if (lim && osa(a, n, lim) <= lim) return { d: title, c: n };
+      }
+      const sug = j.query && j.query.searchinfo && j.query.searchinfo.suggestion;
+      if (sug && !depth && osa(a, norm(sug), Math.max(1, typoAllowance(a.length))) <= Math.max(1, typoAllowance(a.length))) {
+        const r2 = await wikiCheck(sug, 1);
+        if (r2 && r2 !== 'error') return { d: r2.d, c: norm(sug) };
+      }
+      return null;
+    } catch (e) { clearTimeout(t); return 'error'; }
+  })();
+  if (!depth) wikiCache[a] = p;
+  return p;
+}
+let checkToken = 0;
+function runChecks() {
+  const token = ++checkToken;
+  S.checks = {};
+  if (!S.check) return;
+  const L = (S.letter || '').toLowerCase(), pending = [];
+  S.categories.forEach((cat, ci) => {
+    const keys = window.STOP_DICT ? catKeys(cat) : [];
+    S.players.forEach(p => {
+      const ans = (S.answers[p.id] || [])[ci], a = norm(ans), key = p.id + '|' + ci;
+      if (!a || a[0] !== L) return;
+      const hit = keys.length ? lookup(keys, ans) : null;
+      if (hit) S.checks[key] = { s: hit.exact ? 'list' : 'fuzzy', m: hit.d, c: hit.c };
+      else { S.checks[key] = { s: 'pending' }; pending.push([key, ans]); }
+    });
+  });
+  if (!pending.length) return;
+  Promise.all(pending.map(([key, ans]) => wikiCheck(ans).then(res => [key, res]))).then(results => {
+    if (token !== checkToken || S.phase !== 'review') return;
+    results.forEach(([key, res]) => {
+      S.checks[key] = res === 'error' ? { s: 'na' } : res ? { s: 'wiki', m: res.d, c: res.c } : { s: 'unknown' };
+    });
+    computePts(); broadcast();
+  });
+}
+
 /* =================== HOST =================== */
 function newState() {
-  const saved = store.get('stop_settings', null) || {};
+  const saved = store.get('stop_settings_v2', null) || {};
   return {
     phase: 'lobby', players: [], round: 0, letter: null, used: [], stopBy: null,
     categories: Array.isArray(saved.categories) && saved.categories.length ? saved.categories : DEFAULT_CATS.slice(),
-    timer: saved.timer || 0, skipHard: saved.skipHard !== false,
+    timer: saved.timer || 0, skipHard: saved.skipHard !== false, check: saved.check !== false, checks: {},
     answers: {}, finals: {}, votes: {}, roundPts: null, reasons: null, voteThr: 1, remaining: 0, playStart: 0
   };
 }
-function saveSettings() { store.set('stop_settings', { categories: S.categories, timer: S.timer, skipHard: S.skipHard }); }
+function saveSettings() { store.set('stop_settings_v2', { categories: S.categories, timer: S.timer, skipHard: S.skipHard, check: S.check }); }
 
 function hostGame() {
   isHost = true; S = newState();
+  loadDict();
   roomCode = rid(4, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');
   renderMessage('Creating room…');
   const tryBroker = idx => connectRelay(idx, () => {
@@ -290,7 +413,7 @@ function hostHandle(pid, msg) {
       if ((S.phase === 'stopped' || S.phase === 'review') && msg.round === S.round) {
         if (msg.list && msg.list.some(x => x)) S.answers[pid] = cleanList(msg.list);
         S.finals[pid] = true;
-        if (S.phase === 'stopped') maybeReview(); else { computePts(); broadcast(); }
+        if (S.phase === 'stopped') maybeReview(); else { runChecks(); computePts(); broadcast(); }
       }
       return;
     case 'vote': {
@@ -314,7 +437,7 @@ function startRound() {
   if (!pool.length) { S.used = []; pool = ALL.filter(l => !(S.skipHard && HARD.includes(l))); }
   S.letter = pool[Math.floor(Math.random() * pool.length)];
   S.used.push(S.letter);
-  S.round++; S.answers = {}; S.finals = {}; S.votes = {}; S.roundPts = null; S.reasons = null; S.stopBy = null;
+  S.round++; S.answers = {}; S.finals = {}; S.votes = {}; S.checks = {}; S.roundPts = null; S.reasons = null; S.stopBy = null;
   S.phase = 'spinning';
   broadcast();
   const r = S.round;
@@ -344,6 +467,7 @@ function goReview() {
   if (S.phase !== 'stopped') return;
   clearTimeout(reviewTimer);
   S.phase = 'review';
+  runChecks();
   computePts();
   broadcast();
 }
@@ -356,12 +480,17 @@ function computePts() {
   S.categories.forEach((c, ci) => {
     const valid = {};
     S.players.forEach(p => {
+      const key = p.id + '|' + ci;
       const k = norm((S.answers[p.id] || [])[ci]);
-      const rej = (S.votes[p.id + '|' + ci] || []).length >= thr;
+      const voted = (S.votes[key] || []).length >= thr;
+      const ch = (S.checks || {})[key];
       if (!k) reasons[p.id][ci] = 'blank';
       else if (k[0] !== L) reasons[p.id][ci] = 'letter';
-      else if (rej) reasons[p.id][ci] = 'rej';
-      else { reasons[p.id][ci] = 'ok'; valid[p.id] = k; }
+      else if (ch && ch.s === 'unknown') {   // dictionary didn't know it: 0 unless the others vote to allow it
+        if (voted) { reasons[p.id][ci] = 'allowed'; valid[p.id] = k; } else reasons[p.id][ci] = 'unknown';
+      }
+      else if (voted) reasons[p.id][ci] = 'rej';
+      else { reasons[p.id][ci] = 'ok'; valid[p.id] = (ch && ch.c) || k; }
     });
     const counts = {};
     Object.values(valid).forEach(k => counts[k] = (counts[k] || 0) + 1);
@@ -517,6 +646,7 @@ function renderLobby(v) {
         <label class="lbl" for="timer" style="margin-top:14px">Time limit</label>
         <select id="timer">${timerOpts.map(([s, t]) => `<option value="${s}" ${v.timer === s ? 'selected' : ''}>${t}</option>`).join('')}</select>
         <label class="check"><input type="checkbox" id="skipHard" ${v.skipHard ? 'checked' : ''}> Skip Q, X, Y and Z</label>
+        <label class="check"><input type="checkbox" id="check" ${v.check ? 'checked' : ''}> Check answers with the dictionary</label>
         ${v.round ? '<button class="link small" id="reset" style="margin-top:12px">Reset scores</button>' : ''}
       </div>
       <div class="stopbar"><button class="btn" id="spin" style="margin:0" ${v.categories.length ? '' : 'disabled'}>🎲 Spin a letter</button></div>`
@@ -534,6 +664,7 @@ function renderLobby(v) {
     });
     $('#timer').onchange = e => { S.timer = +e.target.value; saveSettings(); broadcast(); };
     $('#skipHard').onchange = e => { S.skipHard = e.target.checked; saveSettings(); broadcast(); };
+    $('#check').onchange = e => { S.check = e.target.checked; saveSettings(); broadcast(); };
     $('#spin').onclick = () => { clearTimeout(bcastT); startRound(); };
     const r = $('#reset'); if (r) r.onclick = () => { if (confirm('Reset everyone to 0?')) { S.players.forEach(p => p.score = 0); S.used = []; broadcast(); } };
   }
@@ -643,7 +774,7 @@ function renderReview(v) {
   $('#app').innerHTML = `
     <div class="playhead"><div class="letter sm">${esc(v.letter)}</div>
       <div class="right"><div style="font-weight:800">Round ${v.round} results</div><div class="muted">10 unique · 5 shared · 0 blank</div></div></div>
-    <p class="hint">Dodgy answer? Tap it to challenge. ${v.voteThr} challenge${v.voteThr > 1 ? 's' : ''} knocks it out.</p>
+    <p class="hint">Tap an answer to challenge it${v.check ? ' — or to allow one the dictionary didn’t recognise' : ''}. ${v.voteThr} vote${v.voteThr > 1 ? 's' : ''} needed.</p>
     ${v.categories.map((c, ci) => `<div class="card"><span class="lbl">${esc(c)}</span>
       ${players.map(p => {
         const a = (v.answers[p.id] || [])[ci] || '';
@@ -652,11 +783,19 @@ function renderReview(v) {
         const r = (reasons[p.id] || [])[ci];
         const pt = (pts[p.id] || [])[ci] || 0;
         const mine = p.id === me.pid;
-        return `<div class="ans ${r === 'rej' ? 'rej' : ''} ${mine ? 'mine' : ''} ${a.trim() ? '' : 'empty'} ${votes.includes(me.pid) ? 'voted' : ''}" data-key="${esc(key)}">
+        const ch = (v.checks || {})[key];
+        let tag = '';
+        if (r === 'unknown') tag = `<small class="warn tagline">not recognised${mine ? '' : ' — tap to allow'}</small>`;
+        else if (r === 'allowed') tag = '<small class="tagline okc">allowed by vote</small>';
+        else if (r === 'ok' && ch) tag = ch.s === 'fuzzy' ? `<small class="tagline okc">≈ ${esc(ch.m)}</small>`
+          : ch.s === 'wiki' ? `<small class="tagline okc">✓ ${esc(ch.m)} <span class="muted2">(Wikipedia)</span></small>`
+          : ch.s === 'pending' ? '<small class="tagline muted2">checking…</small>'
+          : ch.s === 'list' ? '<small class="tagline okc">✓</small>' : '';
+         return `<div class="ans ${r === 'rej' ? 'rej' : ''} ${r === 'unknown' ? 'unk' : ''} ${mine ? 'mine' : ''} ${a.trim() ? '' : 'empty'} ${votes.includes(me.pid) ? 'voted' : ''}" data-key="${esc(key)}">
           <span class="who">${esc(p.name)}</span>
           <span class="what">${a.trim() ? `<span class="txt">${esc(a)}</span>` : '<span class="dash">—</span>'}
             ${r === 'letter' ? ' <small class="warn">wrong letter</small>' : ''}
-            ${votes.length ? ` <span class="votes">✋${votes.length}</span>` : ''}</span>
+            ${votes.length ? ` <span class="votes">${ch && ch.s === 'unknown' ? '👍' : '✋'}${votes.length}</span>` : ''}${tag}</span>
           <span class="pts p${pt}">${pt}</span></div>`;
       }).join('')}</div>`).join('')}
     <div class="card"><span class="lbl">This round</span>
