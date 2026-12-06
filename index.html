@@ -11,6 +11,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Bungee&family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/nosleep.js@0.12.0/dist/NoSleep.min.js"></script>
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;background:#14213d;color:#fff;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -136,7 +137,7 @@ let localEndsAt = 0, spinInt = null, draftT = null, bcastT = null, hostTimer = n
 function setStatus(text, ok) {
   let el = $('#status');
   if (!text) { if (el) el.remove(); return; }
-  if (!el) { el = document.createElement('div'); el.id = 'status'; document.body.appendChild(el); }
+  if (!el) { el = document.createElement('div'); el.id = 'status'; el.onclick = () => { lastForce = 0; forceReconnect(); }; document.body.appendChild(el); }
   el.textContent = text; el.className = ok ? 'ok' : '';
 }
 let actx = null;
@@ -152,12 +153,30 @@ function beep(f = 880, d = .15, type = 'square') {
   } catch (e) {}
 }
 function buzz() { try { navigator.vibrate && navigator.vibrate([150, 60, 150]); } catch (e) {} beep(196, .4, 'sawtooth'); }
-let wakeLock = null;
-async function requestWake() { try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
+let wakeLock = null, noSleep = null;
+function enableNoSleep() {   // must run inside a tap
+  try { if (typeof NoSleep !== 'undefined') { noSleep = noSleep || new NoSleep(); if (!noSleep.isEnabled) noSleep.enable().catch(() => {}); } } catch (e) {}
+}
+async function requestWake() {
+  if (noSleep && noSleep.isEnabled) return;
+  try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('click', () => { if (client) enableNoSleep(); }, true);
+
+/* A phone that locks or switches app gets its connection silently killed. These force a fresh one. */
+let lastForce = 0, hiddenAt = 0;
+function forceReconnect() {
+  if (!client || Date.now() - lastForce < 8000) return;
+  lastForce = Date.now();
+  try { client.end(true, () => { try { client.reconnect(); } catch (e) {} }); } catch (e) {}
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
-  if (client) { requestWake(); if (!client.connected) { try { client.reconnect(); } catch (e) {} } }
-  if (client && !isHost) send({ t: 'join', name: me.name });
+  if (document.visibilityState !== 'visible') { hiddenAt = Date.now(); return; }
+  if (!client) return;
+  requestWake();
+  if (!client.connected || (hiddenAt && Date.now() - hiddenAt > 2000)) { lastForce = 0; forceReconnect(); }
+  else if (isHost) broadcast(); else send({ t: 'join', name: me.name });
+  hiddenAt = 0;
 });
 window.addEventListener('beforeunload', e => { if (isHost && S && S.players.length > 1) { e.preventDefault(); e.returnValue = ''; } });
 
@@ -171,7 +190,7 @@ function connectRelay(idx, onUp, onFail) {
   if (typeof mqtt === 'undefined') { setStatus("Couldn't load the connection library — check internet and reload."); return; }
   brokerIdx = idx;
   const url = testBroker || BROKERS[idx];
-  const opts = { clientId: 'krstop_' + rid(10), clean: true, keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000 };
+  const opts = { clientId: 'krstop_' + rid(10), clean: true, keepalive: 10, reconnectPeriod: 2000, connectTimeout: 8000, resubscribe: false };
   if (!isHost) opts.will = { topic: base() + '/up', payload: JSON.stringify({ t: 'bye', from: me.pid }), qos: 0, retain: false };
   const c = mqtt.connect(url, opts);
   client = c;
@@ -180,8 +199,8 @@ function connectRelay(idx, onUp, onFail) {
   c.on('connect', () => {
     connected = true;
     const first = !everUp; everUp = true; clearTimeout(failT);
-    c.subscribe(base() + (isHost ? '/up' : '/down'), { qos: 0 }, () => { if (first) onUp(); else if (isHost) broadcast(); else send({ t: 'join', name: me.name }); });
-    if (everUp && !first) setStatus('');
+    c.subscribe(base() + (isHost ? '/up' : '/down'), { qos: 1 }, () => { if (first) onUp(); else if (isHost) broadcast(); else send({ t: 'join', name: me.name }); });
+    if (!first) setStatus('');
   });
   c.on('reconnect', () => { if (everUp) setStatus('Reconnecting…'); });
   c.on('close', () => { connected = false; });
@@ -193,7 +212,7 @@ function connectRelay(idx, onUp, onFail) {
   });
   c.on('error', () => {});
 }
-function publish(sub, obj, retain) { if (client && client.connected) client.publish(base() + sub, JSON.stringify(obj), { qos: 0, retain: !!retain }); }
+function publish(sub, obj, retain) { if (client && client.connected) client.publish(base() + sub, JSON.stringify(obj), { qos: 1, retain: !!retain }); }
 function qrSvg(text) {
   try { const q = qrcode(0, 'M'); q.addData(text); q.make(); return q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }); }
   catch (e) { return ''; }
@@ -240,6 +259,8 @@ function hostIncoming(pid, d) {
 }
 function hostTick() {   // presence check + heartbeat so phones know the host is alive
   const now = Date.now();
+  const others = S.players.filter(p => p.id !== me.pid && p.online);
+  if (others.length && !others.some(p => now - (lastSeen[p.id] || 0) < 11000)) forceReconnect();
   S.players.forEach(p => {
     if (p.id === me.pid) return;
     if (p.online && now - (lastSeen[p.id] || 0) > 14000) { p.online = false; if (S.phase === 'stopped') maybeReview(); }
@@ -383,11 +404,15 @@ function joinGame(code, idx = urlBroker, tryAll = false) {
   }, () => { if (!next()) setStatus("Can't reach the game relay — check the internet connection. Still trying…"); });
   clearInterval(hbInt);
   hbInt = setInterval(() => {
-    if (!client || !client.connected) return;
-    send({ t: 'ping' });
-    if (gotState && Date.now() - lastStateAt > 15000) setStatus("Can't hear the host — is their screen on? Waiting…");
-    else if (gotState && $('#status') && $('#status').textContent.startsWith("Can't hear")) setStatus('');
-  }, 4000);
+    if (!client) return;
+    if (client.connected) send({ t: 'ping' });
+    if (!gotState) return;
+    const gap = Date.now() - lastStateAt;
+    if (gap > 10000) {
+      setStatus('Lost the host — reconnecting… (host: keep the game open on screen)');
+      forceReconnect();
+    } else if ($('#status') && $('#status').textContent.startsWith('Lost the host')) setStatus('');
+  }, 3000);
 }
 
 function send(msg) {
@@ -450,15 +475,15 @@ function renderHome() {
     me.name = n.slice(0, 16); store.set('stop_name', me.name); return true;
   };
   if (urlRoom) {
-    $('#joinUrl').onclick = () => { if (getName()) joinGame(urlRoom); };
+    $('#joinUrl').onclick = () => { if (getName()) { enableNoSleep(); joinGame(urlRoom); } };
     $('#hostInstead').onclick = () => { urlRoom = ''; history.replaceState(null, '', location.pathname); renderHome(); };
   } else {
-    $('#host').onclick = () => { if (getName()) hostGame(); };
+    $('#host').onclick = () => { if (getName()) { enableNoSleep(); hostGame(); } };
     const codeEl = $('#code');
     const doJoin = () => {
       const c = codeEl.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (c.length < 4) { codeEl.classList.add('bad'); codeEl.focus(); return; }
-      if (getName()) joinGame(c, 0, true);
+      if (getName()) { enableNoSleep(); joinGame(c, 0, true); }
     };
     $('#join').onclick = doJoin;
     codeEl.addEventListener('keydown', e => { if (e.key === 'Enter') doJoin(); });
